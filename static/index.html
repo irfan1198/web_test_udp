@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#080b0d" />
+    <title>MAV Deck · Local Flight View</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="noise" aria-hidden="true"></div>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="MAV Deck home">
+        <span class="brand-mark">
+          <span></span><span></span><span></span><span></span>
+        </span>
+        <span>
+          <strong>MAV DECK</strong>
+          <small>LOCAL FLIGHT VIEW</small>
+        </span>
+      </a>
+
+      <div class="status-cluster" aria-label="Connection status">
+        <div class="status-pill" id="mav-status" data-status="starting">
+          <i></i>
+          <span><small>MAVLINK</small><strong>STARTING</strong></span>
+        </div>
+        <div class="status-pill" id="video-status" data-status="off">
+          <i></i>
+          <span><small>RTSP</small><strong>OFFLINE</strong></span>
+        </div>
+        <time class="clock" id="clock">--:--:--</time>
+      </div>
+    </header>
+
+    <main class="dashboard">
+      <section class="panel video-panel">
+        <div class="panel-heading video-heading">
+          <div>
+            <p class="eyebrow">OPTICAL FEED</p>
+            <h1>Live camera</h1>
+          </div>
+          <span class="source-label" id="rtsp-source">NO SOURCE</span>
+        </div>
+
+        <div class="video-stage" id="video-stage">
+          <img id="video-feed" alt="Tayangan langsung kamera RTSP" />
+          <div class="video-placeholder" id="video-placeholder">
+            <div class="radar-icon" aria-hidden="true">
+              <span></span>
+            </div>
+            <strong id="video-message">RTSP belum dikonfigurasi</strong>
+            <p>Atur <code>RTSP_URL</code> lalu jalankan ulang server.</p>
+          </div>
+          <div class="video-vignette" aria-hidden="true"></div>
+          <div class="reticle" aria-hidden="true"><i></i><i></i></div>
+          <div class="video-overlay top-left">
+            <span class="rec-dot"></span> LIVE
+          </div>
+          <div class="video-overlay bottom-left" id="video-age">WAITING FOR FEED</div>
+          <div class="corner c1"></div><div class="corner c2"></div>
+          <div class="corner c3"></div><div class="corner c4"></div>
+        </div>
+      </section>
+
+      <section class="panel attitude-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">ORIENTATION</p>
+            <h2>Attitude</h2>
+          </div>
+          <span class="data-rate" id="attitude-age">NO DATA</span>
+        </div>
+
+        <div class="horizon-wrap">
+          <div class="horizon" id="horizon">
+            <div class="horizon-world" id="horizon-world">
+              <div class="sky"></div>
+              <div class="ground"></div>
+              <div class="horizon-line"></div>
+              <div class="pitch-line p-up-2"><span>20</span><i></i><span>20</span></div>
+              <div class="pitch-line p-up-1"><span>10</span><i></i><span>10</span></div>
+              <div class="pitch-line p-down-1"><span>10</span><i></i><span>10</span></div>
+              <div class="pitch-line p-down-2"><span>20</span><i></i><span>20</span></div>
+            </div>
+            <div class="aircraft-symbol"><i></i><span></span><i></i></div>
+            <div class="bank-pointer"></div>
+          </div>
+        </div>
+
+        <div class="attitude-values">
+          <article>
+            <span>ROLL</span>
+            <strong id="roll-value">0.0°</strong>
+            <small id="roll-rate">0.0°/s</small>
+          </article>
+          <article>
+            <span>PITCH</span>
+            <strong id="pitch-value">0.0°</strong>
+            <small id="pitch-rate">0.0°/s</small>
+          </article>
+          <article>
+            <span>YAW</span>
+            <strong id="yaw-value">0.0°</strong>
+            <small id="yaw-rate">0.0°/s</small>
+          </article>
+        </div>
+      </section>
+
+      <section class="panel motors-panel">
+        <div class="panel-heading motor-heading">
+          <div>
+            <p class="eyebrow">OUTPUT MATRIX</p>
+            <h2>Motor values</h2>
+          </div>
+          <span class="source-label" id="motor-source">SERVO_OUTPUT_RAW</span>
+        </div>
+        <div class="motors-grid" id="motors-grid" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <footer>
+      <span><i class="footer-dot"></i> LOCAL SYSTEM</span>
+      <span id="mav-endpoint">UDP · --</span>
+      <span id="uptime">UP 00:00:00</span>
+    </footer>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>
