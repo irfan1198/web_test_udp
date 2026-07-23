@@ -1,8 +1,16 @@
 import math
-import io
 import unittest
+from pathlib import Path
 
-from server import MavlinkWorker, RtspBridge, TelemetryState, parse_motor_channels, public_url
+from server import (
+    MediaMTXBridge,
+    MavlinkWorker,
+    TelemetryState,
+    parse_motor_channels,
+    parse_transcode_crf,
+    parse_transcode_gop,
+    public_url,
+)
 
 
 class Message:
@@ -66,15 +74,79 @@ class TelemetryTests(unittest.TestCase):
         with self.assertRaises(Exception):
             parse_motor_channels("1,1")
 
-    def test_rtsp_bridge_extracts_latest_jpeg(self):
-        bridge = RtspBridge(None)
-        first = b"\xff\xd8first-frame\xff\xd9"
-        second = b"\xff\xd8second-frame\xff\xd9"
-        bridge._read_frames(io.BytesIO(b"noise" + first + second))
-        sequence, frame = bridge.wait_for_frame(-1, timeout=0)
-        self.assertEqual(sequence, 2)
-        self.assertEqual(frame, second)
-        self.assertEqual(bridge.status()["status"], "live")
+    def test_transcode_value_validation(self):
+        self.assertEqual(parse_transcode_crf("23"), 23)
+        self.assertEqual(parse_transcode_gop("30"), 30)
+        with self.assertRaises(Exception):
+            parse_transcode_crf("52")
+        with self.assertRaises(Exception):
+            parse_transcode_gop("0")
+
+    def test_mediamtx_bridge_passes_rtsp_source_through_environment(self):
+        bridge = MediaMTXBridge(
+            "rtsp://user:secret@camera.local/live",
+            "mediamtx",
+            Path("mediamtx.yml"),
+            additional_hosts=["192.168.1.10", "dashboard.local"],
+        )
+        environment = bridge._environment({})
+        self.assertEqual(
+            environment["MTX_PATHS_CAMERA_SOURCE"],
+            "rtsp://user:secret@camera.local/live",
+        )
+        self.assertEqual(environment["MTX_PATHS_CAMERA_RTSPTRANSPORT"], "tcp")
+        self.assertEqual(environment["MTX_WEBRTCADDRESS"], ":8889")
+        self.assertEqual(environment["MTX_WEBRTCLOCALUDPADDRESS"], ":8189")
+        self.assertEqual(environment["MTX_RTSP"], "false")
+        self.assertEqual(
+            environment["MTX_WEBRTCADDITIONALHOSTS"],
+            "192.168.1.10,dashboard.local",
+        )
+
+    def test_transcode_mode_publishes_browser_safe_h264_to_mediamtx(self):
+        bridge = MediaMTXBridge(
+            "rtsp://camera.local/live",
+            "mediamtx",
+            Path("mediamtx.yml"),
+            path_name="camera",
+            mode="transcode",
+            rtsp_publish_port=9554,
+            transcode_preset="veryfast",
+            transcode_crf=20,
+            transcode_gop=25,
+        )
+        environment = bridge._environment({})
+        self.assertEqual(environment["MTX_PATHS_CAMERA_SOURCE"], "publisher")
+        self.assertEqual(environment["MTX_RTSP"], "true")
+        self.assertEqual(environment["MTX_RTSPADDRESS"], "127.0.0.1:9554")
+        self.assertEqual(environment["MTX_RTSPTRANSPORTS"], "tcp")
+
+        command = bridge._ffmpeg_command("/usr/bin/ffmpeg")
+        self.assertEqual(command[command.index("-profile:v") + 1], "baseline")
+        self.assertEqual(command[command.index("-bf") + 1], "0")
+        self.assertEqual(command[command.index("-preset") + 1], "veryfast")
+        self.assertEqual(command[command.index("-crf") + 1], "20")
+        self.assertEqual(command[command.index("-g") + 1], "25")
+        self.assertEqual(command[-1], "rtsp://127.0.0.1:9554/camera")
+
+    def test_browser_video_config_does_not_expose_rtsp_credentials(self):
+        bridge = MediaMTXBridge(
+            "rtsp://user:secret@camera.local:554/live?token=private",
+            "mediamtx",
+            Path("mediamtx.yml"),
+        )
+        browser_config = bridge.browser_config()
+        self.assertEqual(browser_config["source"], "rtsp://camera.local:554/live")
+        self.assertEqual(browser_config["mode"], "passthrough")
+        self.assertNotIn("secret", str(browser_config))
+
+    def test_mediamtx_bridge_status_can_be_updated(self):
+        bridge = MediaMTXBridge(None, "mediamtx", Path("mediamtx.yml"))
+        bridge._set_status("connecting", "WebRTC starting")
+        self.assertEqual(
+            bridge.status(),
+            {"status": "connecting", "note": "WebRTC starting"},
+        )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,20 @@
+# MediaMTX is started by server.py. RTSP credentials and port overrides are
+# injected through MTX_* environment variables and are not stored in this file.
+logLevel: info
+
+# Only the WebRTC reader is exposed. The RTSP camera is pulled as a source;
+# MediaMTX does not need to accept RTSP, RTMP, HLS, or SRT clients.
+rtsp: false
+rtmp: false
+hls: false
+srt: false
+
+webrtc: true
+webrtcAddress: :8889
+webrtcAllowOrigins: ["*"]
+webrtcLocalUDPAddress: :8189
+
+paths:
+  camera:
+    # server.py overrides this with MTX_PATHS_CAMERA_SOURCE.
+    source: publisher

@@ -230,7 +230,7 @@ body {
   background-size: 40px 40px, 40px 40px, auto;
 }
 
-.video-stage > img {
+.video-stage > video {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -240,7 +240,7 @@ body {
   background: #050708;
 }
 
-.video-stage.has-feed > img { display: block; }
+.video-stage.has-feed > video { display: block; }
 
 .video-placeholder {
   position: absolute;

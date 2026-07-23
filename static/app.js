@@ -22,9 +22,13 @@ const dom = {
 };
 
 let config = {};
-let videoStarted = false;
 let motorSignature = "";
 let lastEventAt = 0;
+let videoPeer = null;
+let videoSessionUrl = null;
+let videoRetryTimer = null;
+let videoRetryCount = 0;
+let videoGeneration = 0;
 
 const statusLabels = {
   live: "LIVE",
@@ -103,22 +107,162 @@ function renderMotors(motors) {
   });
 }
 
-function startVideo() {
-  if (videoStarted || !config.rtsp) return;
-  videoStarted = true;
-  dom.videoFeed.src = `/stream.mjpg?v=${Date.now()}`;
-  dom.videoFeed.addEventListener("load", () => dom.videoStage.classList.add("has-feed"));
-  dom.videoFeed.addEventListener("error", () => dom.videoStage.classList.remove("has-feed"));
+function setVideoState(status, note) {
+  setStatus(dom.videoStatus, status, note);
+  dom.videoMessage.textContent = note || "Menunggu video WebRTC";
+  dom.videoAge.textContent = status === "live" ? "WEBRTC · LIVE" : (note || "WAITING FOR FEED").toUpperCase();
+  if (status === "live") dom.videoStage.classList.add("has-feed");
+  if (["error", "off", "connecting"].includes(status)) dom.videoStage.classList.remove("has-feed");
+}
+
+function resolveWhepUrl(video) {
+  if (video.whep_url) return new URL(video.whep_url, window.location.href).toString();
+  const protocol = window.location.protocol === "https:" ? "https:" : "http:";
+  const path = String(video.path || "camera").replace(/^\/+|\/+$/g, "");
+  return `${protocol}//${window.location.hostname}:${video.port || 8889}/${path}/whep`;
+}
+
+function parseIceServers(header) {
+  if (!header) return [];
+  return header.split(/,\s*(?=<)/).flatMap((entry) => {
+    const match = entry.match(
+      /^<(.+?)>;\s*rel="ice-server"(?:;\s*username="(.*?)";\s*credential="(.*?)";\s*credential-type="password")?/i,
+    );
+    if (!match) return [];
+    const server = { urls: [match[1]] };
+    if (match[2] !== undefined) {
+      server.username = JSON.parse(`"${match[2]}"`);
+      server.credential = JSON.parse(`"${match[3]}"`);
+      server.credentialType = "password";
+    }
+    return [server];
+  });
+}
+
+async function getIceServers(whepUrl) {
+  const response = await fetch(whepUrl, { method: "OPTIONS" });
+  if (!response.ok) throw new Error(`WHEP OPTIONS ${response.status}`);
+  return parseIceServers(response.headers.get("Link"));
+}
+
+function waitForIceGathering(peer) {
+  if (peer.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timeout);
+      peer.removeEventListener("icegatheringstatechange", handleState);
+      resolve();
+    };
+    const handleState = () => {
+      if (peer.iceGatheringState === "complete") finish();
+    };
+    const timeout = setTimeout(finish, 5000);
+    peer.addEventListener("icegatheringstatechange", handleState);
+  });
+}
+
+async function closeVideoSession() {
+  videoGeneration += 1;
+  clearTimeout(videoRetryTimer);
+  videoRetryTimer = null;
+  const peer = videoPeer;
+  const sessionUrl = videoSessionUrl;
+  videoPeer = null;
+  videoSessionUrl = null;
+  if (peer) peer.close();
+  dom.videoFeed.srcObject = null;
+  if (sessionUrl) {
+    try {
+      await fetch(sessionUrl, { method: "DELETE", keepalive: true });
+    } catch (_) {
+      // The server also cleans up abandoned peer connections.
+    }
+  }
+}
+
+function scheduleVideoReconnect(note) {
+  if (videoRetryTimer || !config.video?.enabled) return;
+  dom.videoStage.classList.remove("has-feed");
+  setVideoState("connecting", note);
+  const delay = Math.min(8000, 1000 * (2 ** Math.min(videoRetryCount, 3)));
+  videoRetryCount += 1;
+  videoRetryTimer = setTimeout(() => {
+    videoRetryTimer = null;
+    connectVideo();
+  }, delay);
+}
+
+async function connectVideo() {
+  if (!config.video?.enabled) {
+    setVideoState("off", "RTSP_URL belum diatur");
+    return;
+  }
+
+  const gateway = config.video.gateway || {};
+  if (gateway.status === "error") {
+    setVideoState("error", gateway.note || "MediaMTX tidak tersedia");
+    return;
+  }
+
+  await closeVideoSession();
+  const generation = videoGeneration;
+  setVideoState("connecting", "Negosiasi WebRTC…");
+
+  try {
+    const whepUrl = resolveWhepUrl(config.video);
+    const iceServers = await getIceServers(whepUrl);
+    if (generation !== videoGeneration) return;
+
+    const peer = new RTCPeerConnection({ iceServers });
+    videoPeer = peer;
+    peer.addTransceiver("video", { direction: "recvonly" });
+
+    peer.ontrack = (event) => {
+      if (generation !== videoGeneration) return;
+      dom.videoFeed.srcObject = event.streams[0] || new MediaStream([event.track]);
+      dom.videoFeed.play().catch(() => {});
+    };
+    peer.onconnectionstatechange = () => {
+      if (generation !== videoGeneration) return;
+      if (peer.connectionState === "connected") {
+        videoRetryCount = 0;
+        setVideoState("live", "Video WebRTC aktif");
+      } else if (["failed", "closed"].includes(peer.connectionState)) {
+        scheduleVideoReconnect("Koneksi WebRTC terputus");
+      } else if (peer.connectionState === "disconnected") {
+        scheduleVideoReconnect("Mencoba menyambungkan kembali…");
+      }
+    };
+
+    await peer.setLocalDescription(await peer.createOffer());
+    await waitForIceGathering(peer);
+    if (generation !== videoGeneration) return;
+
+    const response = await fetch(whepUrl, {
+      method: "POST",
+      headers: {
+        "Accept": "application/sdp",
+        "Content-Type": "application/sdp",
+      },
+      body: peer.localDescription.sdp,
+    });
+    if (!response.ok) throw new Error(`WHEP ${response.status}`);
+
+    const location = response.headers.get("Location");
+    videoSessionUrl = location ? new URL(location, whepUrl).toString() : null;
+    await peer.setRemoteDescription({ type: "answer", sdp: await response.text() });
+  } catch (error) {
+    console.error("Could not start WebRTC video", error);
+    if (generation === videoGeneration) scheduleVideoReconnect(`WebRTC gagal: ${error.message}`);
+  }
 }
 
 function render(data) {
   lastEventAt = Date.now();
   const attitude = data.attitude || {};
   const link = data.link || { status: "starting", note: "" };
-  const video = data.video || { status: "off", note: "" };
 
   setStatus(dom.mavStatus, link.status, link.note);
-  setStatus(dom.videoStatus, video.status, video.note);
   dom.roll.textContent = formatAngle(attitude.roll);
   dom.pitch.textContent = formatAngle(attitude.pitch);
   dom.yaw.textContent = formatYaw(attitude.yaw);
@@ -133,14 +277,6 @@ function render(data) {
   const pitch = Math.max(-30, Math.min(30, Number(attitude.pitch || 0)));
   dom.horizonWorld.style.transform = `translateY(${pitch * 2.6}px) rotate(${-roll}deg)`;
   renderMotors(data.motors || []);
-
-  dom.videoMessage.textContent = video.note || "Menunggu video RTSP";
-  dom.videoAge.textContent = video.frame_age == null
-    ? (video.note || "WAITING FOR FEED").toUpperCase()
-    : `FRAME AGE · ${Number(video.frame_age).toFixed(1)}S`;
-  if (video.status === "live") dom.videoStage.classList.add("has-feed");
-  if (["error", "off"].includes(video.status)) dom.videoStage.classList.remove("has-feed");
-  startVideo();
 }
 
 function connectEvents() {
@@ -156,19 +292,19 @@ function connectEvents() {
 }
 
 async function init() {
+  connectEvents();
   try {
     const response = await fetch("/api/config", { cache: "no-store" });
     config = await response.json();
     dom.mavEndpoint.textContent = `${config.simulated ? "SIM" : "UDP"} · ${config.mavlink}`;
-    dom.rtspSource.textContent = config.rtsp || "NO SOURCE";
-    if (config.rtsp) {
-      dom.videoMessage.textContent = "Menghubungkan ke RTSP…";
-      startVideo();
-    }
+    dom.rtspSource.textContent = config.video?.source
+      ? `${String(config.video.mode || "passthrough").toUpperCase()} · ${config.video.source}`
+      : "NO SOURCE";
+    connectVideo();
   } catch (error) {
     console.error("Could not load config", error);
+    setVideoState("error", "Konfigurasi dashboard gagal dimuat");
   }
-  connectEvents();
 }
 
 setInterval(() => {
@@ -176,5 +312,10 @@ setInterval(() => {
     hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
   }).format(new Date());
 }, 250);
+
+dom.videoFeed.addEventListener("loadeddata", () => setVideoState("live", "Video WebRTC aktif"));
+window.addEventListener("beforeunload", () => {
+  closeVideoSession();
+});
 
 init();

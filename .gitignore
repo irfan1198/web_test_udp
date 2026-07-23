@@ -2,3 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .env
+/mediamtx
+/mediamtx_*/
+/auto.crt
+/auto.key

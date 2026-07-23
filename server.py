@@ -9,8 +9,10 @@ import logging
 import math
 import mimetypes
 import os
+import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -291,172 +293,272 @@ class SimulatorWorker(threading.Thread):
             self.stop_event.wait(0.1)
 
 
-class RtspBridge(threading.Thread):
-    """Decode RTSP with FFmpeg and publish the latest frame as local MJPEG."""
+class MediaMTXBridge(threading.Thread):
+    """Run MediaMTX and optionally normalize RTSP video with FFmpeg."""
 
     def __init__(
         self,
         url: str | None,
+        binary: str,
+        config_path: Path,
+        path_name: str = "camera",
         transport: str = "tcp",
-        fps: int = 12,
-        width: int = 1280,
+        http_port: int = 8889,
+        udp_port: int = 8189,
+        additional_hosts: list[str] | None = None,
+        public_url_value: str | None = None,
+        mode: str = "passthrough",
+        ffmpeg_binary: str = "ffmpeg",
+        rtsp_publish_port: int = 8554,
+        transcode_preset: str = "ultrafast",
+        transcode_crf: int = 23,
+        transcode_gop: int = 30,
     ) -> None:
-        super().__init__(name="rtsp", daemon=True)
+        super().__init__(name="mediamtx", daemon=True)
         self.url = url
+        self.binary = binary
+        self.config_path = config_path
+        self.path_name = path_name
         self.transport = transport
-        self.fps = fps
-        self.width = width
+        self.http_port = http_port
+        self.udp_port = udp_port
+        self.additional_hosts = additional_hosts or []
+        self.public_url_value = public_url_value
+        self.mode = mode
+        self.ffmpeg_binary = ffmpeg_binary
+        self.rtsp_publish_port = rtsp_publish_port
+        self.transcode_preset = transcode_preset
+        self.transcode_crf = transcode_crf
+        self.transcode_gop = transcode_gop
         self.stop_event = threading.Event()
-        self._condition = threading.Condition()
-        self._frame: bytes | None = None
-        self._sequence = 0
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen[Any] | None = None
+        self._ffmpeg_process: subprocess.Popen[Any] | None = None
         self._status = "off" if not url else "starting"
-        self._note = "RTSP_URL belum diatur" if not url else "Menyiapkan FFmpeg"
-        self._last_frame_mono: float | None = None
-        self._process: subprocess.Popen[bytes] | None = None
+        self._note = (
+            "RTSP_URL belum diatur"
+            if not url
+            else f"Menyiapkan video {self.mode}"
+        )
 
     def stop(self) -> None:
         self.stop_event.set()
-        process = self._process
-        if process and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        with self._condition:
-            self._condition.notify_all()
+        with self._lock:
+            process = self._process
+            ffmpeg_process = self._ffmpeg_process
+        self._terminate_process(ffmpeg_process)
+        self._terminate_process(process)
 
     def status(self) -> dict[str, Any]:
-        with self._condition:
-            frame_age = (
-                None
-                if self._last_frame_mono is None
-                else round(time.monotonic() - self._last_frame_mono, 2)
-            )
-            status = self._status
-            note = self._note
-            if status == "live" and frame_age is not None and frame_age > 3:
-                status = "stale"
-                note = "Frame RTSP terhenti"
-            return {
-                "status": status,
-                "note": note,
-                "frame_age": frame_age,
-                "sequence": self._sequence,
-            }
+        with self._lock:
+            return {"status": self._status, "note": self._note}
 
-    def wait_for_frame(self, sequence: int, timeout: float = 5) -> tuple[int, bytes | None]:
-        with self._condition:
-            if self._sequence == sequence and not self.stop_event.is_set():
-                self._condition.wait(timeout)
-            return self._sequence, self._frame
+    def browser_config(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.url),
+            "source": public_url(self.url),
+            "whep_url": self.public_url_value,
+            "path": self.path_name,
+            "port": self.http_port,
+            "mode": self.mode,
+            "gateway": self.status(),
+        }
+
+    def _environment(self, base: dict[str, str] | None = None) -> dict[str, str]:
+        environment = dict(os.environ if base is None else base)
+        path_key = re.sub(r"[^A-Za-z0-9]", "_", self.path_name).upper()
+        environment[f"MTX_PATHS_{path_key}_SOURCE"] = (
+            "publisher" if self.mode == "transcode" else self.url or "publisher"
+        )
+        environment[f"MTX_PATHS_{path_key}_RTSPTRANSPORT"] = self.transport
+        environment["MTX_WEBRTCADDRESS"] = f":{self.http_port}"
+        environment["MTX_WEBRTCLOCALUDPADDRESS"] = f":{self.udp_port}"
+        environment["MTX_RTSP"] = "true" if self.mode == "transcode" else "false"
+        if self.mode == "transcode":
+            environment["MTX_RTSPADDRESS"] = f"127.0.0.1:{self.rtsp_publish_port}"
+            environment["MTX_RTSPTRANSPORTS"] = "tcp"
+        if self.additional_hosts:
+            environment["MTX_WEBRTCADDITIONALHOSTS"] = ",".join(self.additional_hosts)
+        return environment
+
+    def _ffmpeg_command(self, executable: str) -> list[str]:
+        output_url = f"rtsp://127.0.0.1:{self.rtsp_publish_port}/{self.path_name}"
+        return [
+            executable,
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-nostdin",
+            "-rtsp_transport",
+            self.transport,
+            "-i",
+            self.url or "",
+            "-map",
+            "0:v:0",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            self.transcode_preset,
+            "-tune",
+            "zerolatency",
+            "-profile:v",
+            "baseline",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            str(self.transcode_crf),
+            "-bf",
+            "0",
+            "-g",
+            str(self.transcode_gop),
+            "-keyint_min",
+            str(self.transcode_gop),
+            "-sc_threshold",
+            "0",
+            "-f",
+            "rtsp",
+            "-rtsp_transport",
+            "tcp",
+            output_url,
+        ]
+
+    def _wait_for_rtsp_listener(
+        self,
+        process: subprocess.Popen[Any],
+        timeout: float = 5.0,
+    ) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
+            if process.poll() is not None:
+                return False
+            try:
+                with socket.create_connection(
+                    ("127.0.0.1", self.rtsp_publish_port),
+                    timeout=0.25,
+                ):
+                    return True
+            except OSError:
+                self.stop_event.wait(0.1)
+        return False
+
+    def _rtsp_publish_port_available(self) -> bool:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", self.rtsp_publish_port))
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen[Any] | None) -> None:
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
 
     def run(self) -> None:
         if not self.url:
             return
-        if not shutil.which("ffmpeg"):
-            self._set_status("error", "FFmpeg tidak ditemukan")
+        executable = shutil.which(self.binary)
+        if not executable:
+            self._set_status("error", f"MediaMTX tidak ditemukan: {self.binary}")
             return
+        if not self.config_path.is_file():
+            self._set_status("error", f"Konfigurasi tidak ditemukan: {self.config_path}")
+            return
+        ffmpeg_executable = None
+        if self.mode == "transcode":
+            ffmpeg_executable = shutil.which(self.ffmpeg_binary)
+            if not ffmpeg_executable:
+                self._set_status("error", f"FFmpeg tidak ditemukan: {self.ffmpeg_binary}")
+                return
+            if not self._rtsp_publish_port_available():
+                self._set_status(
+                    "error",
+                    (
+                        f"Port RTSP internal {self.rtsp_publish_port} sudah digunakan; "
+                        "ubah --mediamtx-rtsp-port"
+                    ),
+                )
+                return
 
         while not self.stop_event.is_set():
-            command = [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-rtsp_transport",
-                self.transport,
-                "-i",
-                self.url,
-                "-an",
-                "-vf",
-                f"fps={self.fps},scale={self.width}:-2:force_original_aspect_ratio=decrease",
-                "-q:v",
-                "5",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "mjpeg",
-                "pipe:1",
-            ]
+            process: subprocess.Popen[Any] | None = None
+            ffmpeg_process: subprocess.Popen[Any] | None = None
             try:
-                self._set_status("connecting", "Menghubungkan ke kamera")
-                self._process = subprocess.Popen(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    bufsize=0,
+                note = (
+                    "FFmpeg menormalkan H.264 untuk WebRTC"
+                    if self.mode == "transcode"
+                    else "MediaMTX meneruskan RTSP ke WebRTC"
                 )
-                assert self._process.stdout is not None
-                self._read_frames(self._process.stdout)
-                return_code = self._process.poll()
-                if not self.stop_event.is_set():
-                    self._set_status("error", f"FFmpeg berhenti (kode {return_code})")
+                self._set_status("connecting", note)
+                process = subprocess.Popen(
+                    [executable, str(self.config_path)],
+                    env=self._environment(),
+                    start_new_session=True,
+                )
+                with self._lock:
+                    self._process = process
+
+                if self.mode == "transcode":
+                    if not self._wait_for_rtsp_listener(process):
+                        raise RuntimeError("listener RTSP MediaMTX gagal aktif")
+                    assert ffmpeg_executable is not None
+                    ffmpeg_process = subprocess.Popen(
+                        self._ffmpeg_command(ffmpeg_executable),
+                        start_new_session=True,
+                    )
+                    with self._lock:
+                        self._ffmpeg_process = ffmpeg_process
+
+                while not self.stop_event.is_set():
+                    return_code = process.poll()
+                    if return_code is not None:
+                        self._set_status("error", f"MediaMTX berhenti (kode {return_code})")
+                        break
+                    if ffmpeg_process is not None:
+                        ffmpeg_code = ffmpeg_process.poll()
+                        if ffmpeg_code is not None:
+                            self._set_status("error", f"FFmpeg berhenti (kode {ffmpeg_code})")
+                            break
+                    self.stop_event.wait(0.5)
             except Exception as exc:
                 if not self.stop_event.is_set():
-                    LOG.warning("RTSP bridge error: %s", exc)
-                    self._set_status("error", f"RTSP error: {exc}")
+                    LOG.warning("Video bridge error: %s", exc)
+                    self._set_status("error", f"Video bridge error: {exc}")
             finally:
-                if self._process and self._process.poll() is None:
-                    self._process.terminate()
-                self._process = None
+                self._terminate_process(ffmpeg_process)
+                self._terminate_process(process)
+                with self._lock:
+                    self._process = None
+                    self._ffmpeg_process = None
             self.stop_event.wait(3)
 
-    def _read_frames(self, stream: Any) -> None:
-        buffer = bytearray()
-        while not self.stop_event.is_set():
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            buffer.extend(chunk)
-            while True:
-                start = buffer.find(b"\xff\xd8")
-                if start < 0:
-                    if len(buffer) > 2:
-                        del buffer[:-2]
-                    break
-                end = buffer.find(b"\xff\xd9", start + 2)
-                if end < 0:
-                    if start:
-                        del buffer[:start]
-                    if len(buffer) > 12_000_000:
-                        buffer.clear()
-                    break
-                frame = bytes(buffer[start : end + 2])
-                del buffer[: end + 2]
-                with self._condition:
-                    self._frame = frame
-                    self._sequence += 1
-                    self._last_frame_mono = time.monotonic()
-                    self._status = "live"
-                    self._note = "Video RTSP aktif"
-                    self._condition.notify_all()
-
     def _set_status(self, status: str, note: str) -> None:
-        with self._condition:
+        with self._lock:
             self._status = status
             self._note = note
-            self._condition.notify_all()
 
 
 @dataclass
 class AppContext:
     telemetry: TelemetryState
-    rtsp: RtspBridge
+    video: MediaMTXBridge
     mavlink_url: str
-    rtsp_url: str | None
     simulated: bool
 
     def snapshot(self) -> dict[str, Any]:
-        payload = self.telemetry.snapshot()
-        payload["video"] = self.rtsp.status()
-        return payload
+        return self.telemetry.snapshot()
 
     def config(self) -> dict[str, Any]:
         return {
             "mavlink": self.mavlink_url,
-            "rtsp": public_url(self.rtsp_url),
+            "video": self.video.browser_config(),
             "simulated": self.simulated,
         }
 
@@ -477,8 +579,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(self.app.config())
         elif path == "/events":
             self._serve_events()
-        elif path == "/stream.mjpg":
-            self._serve_mjpeg()
         else:
             self._serve_static(path)
 
@@ -514,27 +614,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
 
-    def _serve_mjpeg(self) -> None:
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        self.send_header("Pragma", "no-cache")
-        self.end_headers()
-        sequence = -1
-        try:
-            while True:
-                next_sequence, frame = self.app.rtsp.wait_for_frame(sequence)
-                if frame is None or next_sequence == sequence:
-                    continue
-                sequence = next_sequence
-                self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
-                self.wfile.write(f"Content-Length: {len(frame)}\r\n\r\n".encode())
-                self.wfile.write(frame)
-                self.wfile.write(b"\r\n")
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            return
-
     def _serve_static(self, request_path: str, head_only: bool = False) -> None:
         relative = "index.html" if request_path == "/" else request_path.lstrip("/")
         candidate = (STATIC_DIR / relative).resolve()
@@ -567,6 +646,35 @@ def parse_motor_channels(value: str) -> list[int]:
     return channels
 
 
+def parse_hosts(value: str) -> list[str]:
+    return [host.strip() for host in value.split(",") if host.strip()]
+
+
+def parse_transcode_crf(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("CRF harus berupa angka") from exc
+    if parsed < 0 or parsed > 51:
+        raise argparse.ArgumentTypeError("CRF harus berada dalam rentang 0..51")
+    return parsed
+
+
+def parse_transcode_gop(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("GOP harus berupa angka") from exc
+    if parsed < 1 or parsed > 600:
+        raise argparse.ArgumentTypeError("GOP harus berada dalam rentang 1..600")
+    return parsed
+
+
+def default_mediamtx_binary() -> str:
+    local_binary = ROOT / "mediamtx"
+    return str(local_binary) if local_binary.is_file() else "mediamtx"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Dashboard lokal MAVLink UDP + RTSP")
     parser.add_argument("--host", default=os.getenv("WEB_HOST", "0.0.0.0"))
@@ -582,8 +690,71 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("tcp", "udp"),
         default=os.getenv("RTSP_TRANSPORT", "tcp"),
     )
-    parser.add_argument("--video-fps", type=int, default=int(os.getenv("VIDEO_FPS", "12")))
-    parser.add_argument("--video-width", type=int, default=int(os.getenv("VIDEO_WIDTH", "1280")))
+    parser.add_argument(
+        "--video-mode",
+        choices=("passthrough", "transcode"),
+        default=os.getenv("VIDEO_MODE", "passthrough"),
+        help="pass RTSP through unchanged or normalize it with FFmpeg",
+    )
+    parser.add_argument("--ffmpeg-bin", default=os.getenv("FFMPEG_BIN", "ffmpeg"))
+    parser.add_argument(
+        "--mediamtx-rtsp-port",
+        type=int,
+        default=int(os.getenv("MEDIAMTX_RTSP_PORT", "8554")),
+        help="loopback RTSP publish port used only in transcode mode",
+    )
+    parser.add_argument(
+        "--transcode-preset",
+        choices=(
+            "ultrafast",
+            "superfast",
+            "veryfast",
+            "faster",
+            "fast",
+            "medium",
+        ),
+        default=os.getenv("TRANSCODE_PRESET", "ultrafast"),
+    )
+    parser.add_argument(
+        "--transcode-crf",
+        type=parse_transcode_crf,
+        default=parse_transcode_crf(os.getenv("TRANSCODE_CRF", "23")),
+    )
+    parser.add_argument(
+        "--transcode-gop",
+        type=parse_transcode_gop,
+        default=parse_transcode_gop(os.getenv("TRANSCODE_GOP", "30")),
+    )
+    parser.add_argument(
+        "--mediamtx-bin",
+        default=os.getenv("MEDIAMTX_BIN", default_mediamtx_binary()),
+    )
+    parser.add_argument(
+        "--mediamtx-config",
+        type=Path,
+        default=Path(os.getenv("MEDIAMTX_CONFIG", ROOT / "mediamtx.yml")),
+    )
+    parser.add_argument("--webrtc-path", default=os.getenv("WEBRTC_PATH", "camera"))
+    parser.add_argument(
+        "--webrtc-port",
+        type=int,
+        default=int(os.getenv("WEBRTC_PORT", "8889")),
+    )
+    parser.add_argument(
+        "--webrtc-udp-port",
+        type=int,
+        default=int(os.getenv("WEBRTC_UDP_PORT", "8189")),
+    )
+    parser.add_argument(
+        "--webrtc-additional-hosts",
+        type=parse_hosts,
+        default=parse_hosts(os.getenv("WEBRTC_ADDITIONAL_HOSTS", "")),
+    )
+    parser.add_argument(
+        "--webrtc-public-url",
+        default=os.getenv("WEBRTC_PUBLIC_URL") or None,
+        help="WHEP URL exposed to browsers; inferred from the dashboard host when omitted",
+    )
     parser.add_argument(
         "--motor-channels",
         type=parse_motor_channels,
@@ -600,7 +771,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.video_mode not in {"passthrough", "transcode"}:
+        parser.error("VIDEO_MODE harus passthrough atau transcode")
+    if args.transcode_preset not in {
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+    }:
+        parser.error("TRANSCODE_PRESET tidak valid")
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -614,8 +797,28 @@ def main() -> None:
     else:
         telemetry_worker = MavlinkWorker(telemetry, args.mavlink)
 
-    rtsp = RtspBridge(args.rtsp_url, args.rtsp_transport, args.video_fps, args.video_width)
-    app = AppContext(telemetry, rtsp, args.mavlink, args.rtsp_url, args.simulate)
+    mediamtx_config = args.mediamtx_config
+    if not mediamtx_config.is_absolute():
+        mediamtx_config = ROOT / mediamtx_config
+
+    video = MediaMTXBridge(
+        args.rtsp_url,
+        args.mediamtx_bin,
+        mediamtx_config,
+        args.webrtc_path,
+        args.rtsp_transport,
+        args.webrtc_port,
+        args.webrtc_udp_port,
+        args.webrtc_additional_hosts,
+        args.webrtc_public_url,
+        mode=args.video_mode,
+        ffmpeg_binary=args.ffmpeg_bin,
+        rtsp_publish_port=args.mediamtx_rtsp_port,
+        transcode_preset=args.transcode_preset,
+        transcode_crf=args.transcode_crf,
+        transcode_gop=args.transcode_gop,
+    )
+    app = AppContext(telemetry, video, args.mavlink, args.simulate)
     DashboardHandler.app = app
     httpd = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
     httpd.daemon_threads = True
@@ -628,22 +831,29 @@ def main() -> None:
         shutdown_started.set()
         LOG.info("Stopping dashboard...")
         telemetry_worker.stop()
-        rtsp.stop()
+        video.stop()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
     telemetry_worker.start()
-    rtsp.start()
+    video.start()
     LOG.info("Dashboard: http://%s:%s", "localhost" if args.host == "0.0.0.0" else args.host, args.port)
     LOG.info("MAVLink: %s%s", args.mavlink, " (simulation)" if args.simulate else "")
     LOG.info("RTSP: %s", public_url(args.rtsp_url) or "not configured")
+    if args.rtsp_url:
+        LOG.info(
+            "Video: %s, WebRTC/WHEP port %s, path /%s/whep",
+            args.video_mode,
+            args.webrtc_port,
+            args.webrtc_path,
+        )
     try:
         httpd.serve_forever(poll_interval=0.25)
     finally:
         telemetry_worker.stop()
-        rtsp.stop()
+        video.stop()
         httpd.server_close()
 
 
